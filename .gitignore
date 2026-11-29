@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+workspace-data/
+*.db
+*.db-wal
+*.db-shm
+.venv/
