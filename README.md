@@ -102,10 +102,84 @@ Upload bodies are spooled in fixed-size chunks (the full file is never held
 in memory) and rejected with `422 checksum_mismatch` on length or SHA-256
 failure without altering the existing version.
 
+### Restore points
+A restore point is a saved copy of one non-root directory. It can later
+restore that directory over any existing non-root directory, any number of
+times, and can be deleted when no longer needed.
+
+| Method & path | Body | Meaning |
+| --- | --- | --- |
+| `POST /api/restore-points` | `{"path": "docs"}` | save a point of an existing directory |
+| `GET /api/restore-points` | — | list points (`id`, `source_path`, `created_at`) |
+| `DELETE /api/restore-points/{id}` | — | delete a point |
+| `POST /api/restore-points/{id}/restore` | `{"request_id","target"}` | replace `target` with the point |
+
+Restoring returns a receipt, e.g.
+
+```json
+{"request_id": "r-1", "restore_point": "rp-…", "target": "docs",
+ "object_id": 42, "replaced_object_id": 17, "files": 3, "directories": 2}
+```
+
+Semantics:
+
+- **What is saved** is exactly what the committed directory holds at the
+  moment of `POST`: names, empty subdirectories, file bytes, and, for every
+  file, the group of names *inside this tree* that are hard links of one
+  object. A link whose other names all live outside the saved tree is
+  recorded as an ordinary single-name file (the outside names are not part
+  of the point). Saving reads one tree snapshot; content is copied out (or,
+  where the filesystem allows, hard-linked to the immutable version blob,
+  which costs no bytes). The point is independent of the live tree: renaming
+  the source, deleting it, or writing through a hard link alias elsewhere
+  leaves the point usable, including across a process restart.
+- **Restoring** replaces the target's entry in one transaction. Every other
+  process sees the complete old or the complete new tree. Names not present
+  in the point are removed. Every restored file is a **new object** starting
+  at version 1: a set of names that was one file at save time is one new
+  object again (still mutually hard-linked), while distinct files that merely
+  had equal bytes stay distinct. Repeated restores of one point each produce
+  independent trees.
+- **Old objects are never reused.** Handles opened on the old tree, in-flight
+  downloads (`GET /api/content` pins), and hard links outside the target keep
+  reading/writing their original object. New content is materialised before
+  commit under `snap/` staging, so a rejected, invalid or missing point never
+  leaves half a tree.
+- **Ordering.** A restore serialises in the same SQLite write transactions as
+  moves, swaps, links and version publishes, so any concurrent mix has a
+  well-defined complete-operation order. Content copying happens outside the
+  tree lock (restore points live in their own database), so writes to other
+  directories do not wait for a large copy.
+- **Idempotency.** `request_id` is the caller's idempotency key. A retry with
+  the same id and parameters returns the original success receipt — even if
+  the target has since been edited or the point deleted — and does not
+  restore again. Reusing an id with different parameters is
+  `409 request_conflict`. If the process dies after the commit, the receipt
+  is already stored; if it dies before, the retry performs the restore
+  (a rollback leaves nothing behind).
+- **Deleting a point** removes its saved content and prevents *new* restores
+  of it. Files already spliced into the workspace, and old objects still in
+  use, are unaffected; retries of an already committed `request_id` still
+  return their receipt.
+- **Reclamation.** Snapshot content is unlinked when its point is deleted
+  and orphaned at startup; staging directories left by a crash are swept
+  when stale. The old tree displaced by a restore is collected in the same
+  commit (its objects lose every name), except for objects still named by
+  an outside hard link, an open handle or a download pin — those stay alive
+  and are collected once the last of those references goes away, exactly as
+  for ordinary deletes. Unreferenced blob files younger than the upload
+  staleness window are left for a later restart so they are never mistaken
+  for crash leftovers while another process is still committing them.
+
+Points are stored in `snapshot.db` / `snapshot-work.db` plus `snap/` under
+`WORKSPACE_ROOT`; startup recovery (shared by all workers via an flock)
+drops unreferenced snapshot rows and content files.
+
 ### Error codes
-`400 invalid_path`, `404 not_found`, `409 conflict`
+`400 invalid_path`, `400 invalid_request`, `404 not_found`, `409 conflict`
 (`version_conflict`, `ancestor_cycle`, `ancestor_relation`, `dir_hardlink`,
-`dir_not_empty`, `not_file`, `not_directory`), `422 checksum_mismatch`.
+`dir_not_empty`, `not_file`, `not_directory`, `request_conflict`),
+`422 checksum_mismatch`.
 
 ## Tests
 
@@ -120,3 +194,11 @@ blob reclamation, crash recovery (orphan uploads/blobs, half swaps), and
 real multi-process tests that spawn separate OS processes against one shared
 workspace, plus a live multi-worker uvicorn smoke script
 (`tests/multiworker_smoke.py`).
+
+Restore-point coverage (`tests/test_restore_points.py`): a save/restore with
+internal and external hard links and empty directories, byte-identical
+distinct files, request-id idempotency (including a process killed after
+commit and one killed before commit), deletion semantics, a restore that
+copies content while another directory is written, and real multi-process
+restores racing moves, swaps, links and publishes (plus concurrent saves
+and a download pinned across a restore).

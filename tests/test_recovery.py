@@ -66,12 +66,32 @@ def test_orphan_blob_from_crash_after_commit_before_unlink(ws_root):
     orphan_path = os.path.join(shard, "999999")
     with open(orphan_path, "wb") as fh:
         fh.write(b"orphan")
+    # mark it old: only stale unreferenced blobs are crash leftovers; a young
+    # one may belong to a publish currently committing in another process.
+    from wsbackend.store import STALE_TMP_AGE_S
+    import time as _time
+    old_ts = _time.time() - STALE_TMP_AGE_S - 10
+    os.utime(orphan_path, (old_ts, old_ts))
     assert os.path.exists(orphan_path)
 
     Store(ws_root)  # restart recovery
     assert not os.path.exists(orphan_path)
     # current data intact
     assert s.stat("f")["version"] == 3
+
+
+def test_fresh_unreferenced_blob_is_not_swept(ws_root):
+    """A young orphan may be content of an in-flight publish elsewhere."""
+    s = Store(ws_root)
+    s.create_file("f")
+    shard = os.path.join(s.blobs_dir, "ab", "cd")
+    os.makedirs(shard, exist_ok=True)
+    fresh = os.path.join(shard, "999999")
+    with open(fresh, "wb") as fh:
+        fh.write(b"in-flight")
+    Store(ws_root)  # recovery must leave a fresh unreferenced blob alone
+    assert os.path.exists(fresh)
+    os.unlink(fresh)
 
 
 def test_no_dangling_entries_possible_by_construction(ws_root):

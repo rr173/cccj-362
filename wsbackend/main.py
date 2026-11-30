@@ -42,6 +42,11 @@ class SwapBody(BaseModel):
     b: str
 
 
+class RestoreBody(BaseModel):
+    request_id: str
+    target: str
+
+
 def create_app(workspace_root: str) -> FastAPI:
     app = FastAPI(title="Shared Workspace File Backend", version="1.0")
     store = Store(workspace_root)
@@ -90,6 +95,23 @@ def create_app(workspace_root: str) -> FastAPI:
     @app.get("/api/stat")
     async def stat(path: str) -> dict[str, Any]:
         return store.stat(path)
+
+    # ------------------------------------------------------- restore points
+    @app.post("/api/restore-points")
+    async def save_restore_point(body: PathBody) -> dict[str, Any]:
+        return store.save_restore_point(body.path)
+
+    @app.get("/api/restore-points")
+    async def list_restore_points() -> dict[str, Any]:
+        return store.list_restore_points()
+
+    @app.delete("/api/restore-points/{point_id}")
+    async def delete_restore_point(point_id: str) -> dict[str, Any]:
+        return store.delete_restore_point(point_id)
+
+    @app.post("/api/restore-points/{point_id}/restore")
+    async def restore_restore_point(point_id: str, body: RestoreBody) -> dict[str, Any]:
+        return store.restore_restore_point(point_id, body.target, body.request_id)
 
     # ------------------------------------------------------------- handles
     @app.post("/api/open")

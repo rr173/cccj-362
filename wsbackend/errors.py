@@ -31,3 +31,10 @@ class ChecksumMismatch(WorkspaceError):
 class InvalidPath(WorkspaceError):
     status_code = 400
     code = "invalid_path"
+
+
+class InvalidRequest(WorkspaceError):
+    """Malformed or incomplete request body (not a path problem)."""
+
+    status_code = 400
+    code = "invalid_request"
