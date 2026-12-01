@@ -47,6 +47,11 @@ class RestoreBody(BaseModel):
     target: str
 
 
+class SyncBody(BaseModel):
+    path: str = ""
+    page_size: int | None = None
+
+
 def create_app(workspace_root: str) -> FastAPI:
     app = FastAPI(title="Shared Workspace File Backend", version="1.0")
     store = Store(workspace_root)
@@ -95,6 +100,28 @@ def create_app(workspace_root: str) -> FastAPI:
     @app.get("/api/stat")
     async def stat(path: str) -> dict[str, Any]:
         return store.stat(path)
+
+    # --------------------------------------------------------- sync API
+    #
+    # POST /api/sync/snapshot  - begin (or continue a paged) initial sync
+    # GET  /api/sync/page       - continue a snapshot or fetch a delta page
+    #
+    # Cursors are opaque signed tokens; they never embed real server paths
+    # other than the caller's own logical scope. All durable state (frozen
+    # snapshot rows, journal) is in SQLite, so any worker can serve any page.
+    @app.post("/api/sync/snapshot")
+    async def sync_snapshot(body: SyncBody) -> dict[str, Any]:
+        return store.sync.start_snapshot(body.path, body.page_size)
+
+    @app.get("/api/sync/page")
+    async def sync_page(
+        cursor: str,
+        page_size: int | None = None,
+        max_commits: int | None = None,
+    ) -> dict[str, Any]:
+        # httpx/Starlette parse a present "?page_size=0" into int 0; the
+        # service validates the range and rejects it explicitly.
+        return store.sync.read_page(cursor, page_size, max_commits)
 
     # ------------------------------------------------------- restore points
     @app.post("/api/restore-points")

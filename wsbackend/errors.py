@@ -38,3 +38,20 @@ class InvalidRequest(WorkspaceError):
 
     status_code = 400
     code = "invalid_request"
+
+
+class InvalidCursor(WorkspaceError):
+    """Malformed, unsigned or wrong-kind sync cursor."""
+
+    status_code = 400
+    code = "invalid_cursor"
+
+
+class CursorExpired(WorkspaceError):
+    """The cursor references sync history older than the retention window.
+
+    The client must restart the subscription with an initial sync.
+    """
+
+    status_code = 410
+    code = "cursor_expired"

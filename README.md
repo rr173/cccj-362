@@ -17,7 +17,7 @@ Two layers, kept consistent by committing them together:
 
 | Layer | Contents |
 | --- | --- |
-| `meta.db` | `objects` (file/directory inode), `object_versions` (version → blob), `entries` (directory entries: parent/name/child), `handles`, `pins` |
+| `meta.db` | `objects` (file/directory inode), `object_versions` (version → blob), `entries` (directory entries: parent/name/child), `handles`, `pins`, plus the sync journal (`sync_commits`, `sync_changes`) and frozen initial-sync copies (`sync_snapshots`, `sync_snapshot_rows`) |
 | `blobs/xx/yy/<rowid>` | one immutable content file per object version |
 | `tmp/` | streaming uploads in progress |
 
@@ -180,6 +180,149 @@ drops unreferenced snapshot rows and content files.
 (`version_conflict`, `ancestor_cycle`, `ancestor_relation`, `dir_hardlink`,
 `dir_not_empty`, `not_file`, `not_directory`, `request_conflict`),
 `422 checksum_mismatch`.
+
+## Synchronisation API
+
+A remote editor that lost its connection must not have to re-read the whole
+workspace. Two endpoints maintain an index of one **scope** — a caller-given
+logical path meaning that location and everything below it. The subscription
+follows the *logical path*: move the directory away and the scope becomes
+empty; recreate the same path later and the new tree is delivered through the
+same cursor.
+
+| Method & path | Body / query | Meaning |
+| --- | --- | --- |
+| `POST /api/sync/snapshot` | `{"path": "proj", "page_size": 500}` | begin an initial (re)sync |
+| `GET  /api/sync/page` | `?cursor=<opaque>&page_size=&max_commits=` | next snapshot or delta page |
+
+Cursors are opaque, HMAC-signed tokens (no server-side session state). All
+durable state is in `meta.db`, so any worker — or a restarted process — can
+serve any page from a cursor another process issued.
+
+### Initial (snapshot) sync
+
+`POST /api/sync/snapshot` takes one committed point (`anchor_seq`),
+materialises a **frozen copy** of the scope subtree into the snapshot tables
+and returns the first page. Repeated `GET /api/sync/page` walks the frozen
+copy with a keyset cursor (`path > last`, so no offset scan):
+
+```json
+{
+  "kind": "snapshot",
+  "scope": "proj",
+  "anchor_seq": 42,
+  "done": false,
+  "cursor_kind": "snapshot",
+  "cursor": "eyJ….<hmac>",
+  "entries": [
+    {"path": "proj", "type": "dir", "object_id": 7},
+    {"path": "proj/a.txt", "type": "file", "object_id": 12,
+     "version": 3, "size": 128, "sha256": "…"}
+  ]
+}
+```
+
+- Every page belongs to the **same committed point**; mutations while paging
+  never change the frozen rows (the workspace stays fully writable).
+- Entries carry path, type and a stable `object_id`. Files additionally carry
+  `version`, `size` and the SHA-256 `sha256` summary. File contents are never
+  transferred.
+- Hard links share one `object_id`; deleting a file and creating a new one at
+  the same path (even with identical bytes) yields a new `object_id` because
+  object ids are `AUTOINCREMENT` and never reused.
+- The final snapshot page (`"done": true`) returns a **delta cursor** parked
+  at `anchor_seq`.
+- A scope that does not exist is `404 not_found`; retry later once it appears.
+
+### Incremental (delta) sync
+
+Feeding the delta cursor to `GET /api/sync/page` returns commits in server
+commit order. One commit is never split across pages; `max_commits` bounds how
+many commits are inspected per page:
+
+```json
+{
+  "kind": "delta",
+  "scope": "proj",
+  "checked_until": 47,
+  "has_more": true,
+  "cursor_kind": "delta",
+  "cursor": "…",
+  "commits": [
+    {"seq": 46, "kind": "publish",
+     "changes": [
+       {"change": "changed", "entry": {"path": "proj/a.txt", "type": "file",
+        "object_id": 12, "version": 4, "size": 130, "sha256": "…"}}]},
+    {"seq": 47, "kind": "move",
+     "changes": [
+       {"change": "removed", "path": "proj/sub/b"},
+       {"change": "added", "entry": {"path": "proj/b", "type": "file", …}}]}
+  ]
+}
+```
+
+- `removed` carries the path only; `added`/`changed` carry the complete new
+  entry. Applying one commit's whole batch yields the index as of that commit.
+- A directory move or swap across the scope boundary emits removed/added rows
+  for **every descendant**, and a restore-point replacement emits one
+  `restore` commit covering the whole replaced subtree. No reader ever sees
+  half a swap or half a restore — journaling shares the mutation transaction.
+- A write through a hard link outside the scope, or through an open handle,
+  produces a `changed` row for **every surviving alias** of the object inside
+  the scope. Alias lookup uses the indexed `entries(child_id)`, not a
+  workspace scan, and historical delta pages read indexed journal rows rather
+  than re-walking the tree per commit.
+- Failed or uncommitted writes leave no journal trace (the journal is written
+  inside the same transaction as the tree change). A retried restore with an
+  already-committed `request_id` returns its receipt and produces no second
+  commit. A commit whose HTTP response was lost (or whose worker died) is
+  still delivered, because the durable commit is what the cursor reads.
+- A page with no in-scope change still reports `checked_until`; the same
+  cursor can be re-read any number of times while it remains inside the
+  retention window and returns identical results.
+- Paging arguments are validated on every call: `page_size` and `max_commits`
+  must be positive (`400 invalid_request`); a malformed or unsigned cursor is
+  `400 invalid_cursor`.
+
+### Retention and re-initialisation
+
+`SYNC_HISTORY_WINDOW` (default `100`) sets how many of the **most recent
+path-view-changing commits** are kept globally. On every new commit, older
+`sync_commits`/`sync_changes` rows and snapshots anchored outside the window
+are reaped in the same transaction; startup recovery additionally sweeps rows
+a crashed process could have orphaned.
+
+Any cursor — snapshot or delta — that needs history older than the oldest
+retained commit fails explicitly with:
+
+```
+410 cursor_expired
+{"error": "cursor_expired",
+ "detail": "sync history behind this cursor has been reaped; restart …"}
+```
+
+The client's only required reaction is to discard the cursor and run a fresh
+`POST /api/sync/snapshot`. No silent gap is possible.
+
+### How a client maintains its index
+
+1. `POST /api/sync/snapshot` for the scope, then page with
+   `GET /api/sync/page` until `done`; store every entry keyed by path and keep
+   the returned delta cursor.
+2. Poll (or long-poll behind a gateway) `GET /api/sync/page` with the delta
+   cursor. For each commit, in order: remove `removed` paths, then upsert
+   `added`/`changed` entries. Persist the new cursor only **after** the whole
+   commit batch has been applied — a crash before that simply re-reads the
+   same cursor, which is idempotent.
+3. On `410 cursor_expired`, drop the local index for that scope and restart at
+   step 1.
+4. Compare `object_id` to detect hard links (same id) versus same-named
+   recreated files (different id); use `version`/`sha256` to decide whether
+   cached content needs refetching via the existing content endpoints.
+
+`tests/test_sync_http.py` contains a runnable reference implementation of
+this state machine (`ClientIndex`) including convergence assertions against a
+fresh server snapshot.
 
 ## Tests
 

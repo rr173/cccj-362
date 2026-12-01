@@ -31,6 +31,7 @@ from typing import Iterator
 from .errors import ChecksumMismatch, Conflict, InvalidPath, InvalidRequest, NotFound
 from .paths import MAX_NAME_LEN
 from .paths import split as split_path
+from .sync import DEFAULT_HISTORY_WINDOW, SyncService
 
 DIR = "dir"
 FILE = "file"
@@ -64,6 +65,16 @@ class Store:
         self.snap_dir = os.path.join(self.root, SNAP_SUBDIR)
         os.makedirs(self.snap_dir, exist_ok=True)
         self._tls = threading.local()
+        # Sync history retention: number of path-view-changing commits kept
+        # for paged initial sync and delta subscriptions.
+        try:
+            history_window = int(os.environ.get("SYNC_HISTORY_WINDOW",
+                                                str(DEFAULT_HISTORY_WINDOW)))
+            if history_window < 1:
+                raise ValueError
+        except ValueError:
+            history_window = DEFAULT_HISTORY_WINDOW
+        self.sync = SyncService(self, history_window)
         self._init_schema()
         self.startup_recover()
 
@@ -114,19 +125,56 @@ class Store:
                     time.sleep(BUSY_SLEEP_S)
                     continue
                 raise
+        # Transactions on different SQLite connections (the tree database and
+        # the separate restore-point snapshot database) may nest on one
+        # thread. Track depth per connection so only the tree connection's
+        # top-level transaction drives sync-journal bookkeeping.
+        stack = getattr(self._tls, "tx_stack", None)
+        if stack is None:
+            stack = []
+            self._tls.tx_stack = stack
+        top = stack[-1] if stack else None
+        is_new_top_level = top is None or top is not conn
+        stack.append(conn)
+        if is_new_top_level and conn is self.conn:
+            # Fresh top-level tree transaction: watches left by a previous
+            # one (committed or rolled back) belong to dead state.
+            self.sync.reset_watches()
+            self._tls.pending_publish = None
         try:
             yield conn
         except BaseException:
-            # Covers Exception and the process-to-die paths
-            # (KeyboardInterrupt, SystemExit) alike: an open transaction
-            # must never leak into the next call on this thread.
             try:
                 conn.execute("ROLLBACK")
             except sqlite3.OperationalError:
                 pass
+            stack.pop()
+            if is_new_top_level and conn is self.conn:
+                # A rolled-back write must leave no sync trace; the watches
+                # it collected are discarded, so nothing is journaled later.
+                self.sync.reset_watches()
+                self._tls.pending_publish = None
+                self._tls.sync_kind = None
             raise
         else:
+            tree_top_level = is_new_top_level and conn is self.conn
+            if tree_top_level:
+                publish = getattr(self._tls, "pending_publish", None)
+                if publish is not None:
+                    # A content publish records version changes by object
+                    # alias rather than by a watched subtree; both journaling
+                    # paths use the same commit/retention tables.
+                    self.sync.record_publish(
+                        publish["obj_id"], publish["kind"],
+                        version=publish["version"], size=publish["size"],
+                        sha256=publish["sha256"])
+                else:
+                    self.sync.record_commit(
+                        getattr(self._tls, "sync_kind", "mutation"))
+                self.sync.reset_watches()
+                self._tls.sync_kind = None
             conn.execute("COMMIT")
+            stack.pop()
 
     @contextmanager
     def tx(self, immediate: bool = True) -> Iterator[sqlite3.Connection]:
@@ -282,7 +330,7 @@ class Store:
             c.execute(
                 """
                 CREATE TABLE IF NOT EXISTS objects (
-                    id INTEGER PRIMARY KEY,
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
                     type TEXT NOT NULL CHECK (type IN ('dir','file')),
                     created_at TEXT NOT NULL
                 )"""
@@ -382,6 +430,9 @@ class Store:
             # atomic swap even though the committed state is perfectly valid.
             c.execute("DROP TRIGGER IF EXISTS trg_entries_dir_one_parent_insert")
             c.execute("DROP TRIGGER IF EXISTS trg_entries_dir_one_parent_update")
+            # Synchronisation journal + snapshot tables (same database, same
+            # cross-process transactions as the tree itself).
+            self.sync.init_schema(c)
 
     # ------------------------------------------------------------- blob paths
     def _blob_relpath(self, blob_id: int) -> str:
@@ -424,7 +475,11 @@ class Store:
                 reclaimed_blobs.extend(self._gc_old_versions())
                 reclaimed_blobs.extend(self._reclaim_unreachable())
             self._remove_blob_files(reclaimed_blobs)
-            # 1b. Restore points: drop uncommitted request receipts, snapshot
+            # 1b. Sync history: drop journal rows and frozen snapshots that
+            #     fell outside the retention window without a later commit to
+            #     trigger the normal in-transaction reaping.
+            self.sync.sweep_on_startup()
+            # 1c. Restore points: drop uncommitted request receipts, snapshot
             #     rows no point can reach, orphaned content files and stale
             #     staging directories from a crash.
             self._recover_restore_points()
@@ -675,6 +730,8 @@ class Store:
             raise InvalidPath("cannot mkdir the workspace root")
         parent_parts, name = parts[:-1], parts[-1]
         with self.tx():
+            self._tls.sync_kind = "mkdir"
+            self.sync.watch(parts)
             parent = self.resolve(parent_parts)
             if parent["type"] != DIR:
                 raise Conflict(f"not a directory: {'/'.join(parent_parts)}",
@@ -692,6 +749,8 @@ class Store:
             raise InvalidPath("cannot create a file at the workspace root")
         parent_parts, name = parts[:-1], parts[-1]
         with self.tx():
+            self._tls.sync_kind = "create_file"
+            self.sync.watch(parts)
             parent = self.resolve(parent_parts)
             if parent["type"] != DIR:
                 raise Conflict(f"not a directory: {'/'.join(parent_parts)}",
@@ -747,10 +806,12 @@ class Store:
         if not dst_parts:
             raise InvalidPath("cannot create a link at the workspace root")
         with self.tx():
+            self._tls.sync_kind = "hardlink"
             src = self.resolve(src_parts)
             if src["type"] == DIR:
                 raise Conflict("hard links to directories are not supported",
                                code="dir_hardlink")
+            self.sync.watch(dst_parts)
             dst_parent = self.resolve(dst_parts[:-1])
             if dst_parent["type"] != DIR:
                 raise Conflict("destination parent is not a directory",
@@ -770,6 +831,12 @@ class Store:
             raise InvalidPath("cannot move something onto the workspace root")
         with self.tx():
             # Resolution and mutation share this one snapshot/transaction.
+            # Watch both ends before anything changes: the diff then shows
+            # every descendant path leaving the source and arriving at the
+            # destination in the same commit.
+            self._tls.sync_kind = "move"
+            self.sync.watch(src_parts)
+            self.sync.watch(dst_parts)
             src = self.resolve(src_parts)
             src_parent = self.resolve(src_parts[:-1])
             src_entry = self._entry(src_parent["id"], src_parts[-1])
@@ -800,6 +867,9 @@ class Store:
         if a_parts == b_parts:
             raise Conflict("cannot swap a path with itself")
         with self.tx():
+            self._tls.sync_kind = "swap"
+            self.sync.watch(a_parts)
+            self.sync.watch(b_parts)
             obj_a = self.resolve(a_parts)
             obj_b = self.resolve(b_parts)
             parent_a = self.resolve(a_parts[:-1])
@@ -850,6 +920,8 @@ class Store:
             raise InvalidPath("cannot delete the workspace root")
         reclaimed: list[int] = []
         with self.tx():
+            self._tls.sync_kind = "delete"
+            self.sync.watch(parts)
             obj = self.resolve(parts)
             parent = self.resolve(parts[:-1])
             entry = self._entry(parent["id"], parts[-1])
@@ -959,6 +1031,13 @@ class Store:
                     code="version_conflict",
                 )
             new_version = cur + 1
+            # The journal is recorded per surviving alias at commit time
+            # (see _begin), so writes via a hard link or an open handle reach
+            # every in-scope name without scanning the workspace.
+            self._tls.pending_publish = {
+                "obj_id": obj_id, "kind": "publish",
+                "version": new_version, "size": size, "sha256": sha256,
+            }
             ver_id = c.execute(
                 "INSERT INTO object_versions (object_id, version, blob_path, size, sha256, created_at) "
                 "VALUES (?,?,?,?,?,?)",
@@ -1415,6 +1494,11 @@ class Store:
                 receipt = self._committed_receipt(request_id, point_id, target_rel)
                 if receipt is not None:
                     return receipt
+                # Snapshot the old target subtree before the splice; the
+                # post-commit diff yields one commit containing all removed
+                # descendants and all newly materialised ones.
+                self._tls.sync_kind = "restore"
+                self.sync.watch(target_parts)
                 point = c.execute(
                     "SELECT root_snapshot_id FROM restore_points WHERE id=?",
                     (point_id,)).fetchone()
