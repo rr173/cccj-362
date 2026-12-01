@@ -52,6 +52,23 @@ class SyncBody(BaseModel):
     page_size: int | None = None
 
 
+class EditBody(BaseModel):
+    request_id: str
+    base_revision: int
+    start: int
+    end: int
+    text: str = ""
+
+
+class PublishBody(BaseModel):
+    request_id: str
+    revision: int
+
+
+class DiscardBody(BaseModel):
+    request_id: str
+
+
 def create_app(workspace_root: str) -> FastAPI:
     app = FastAPI(title="Shared Workspace File Backend", version="1.0")
     store = Store(workspace_root)
@@ -59,10 +76,11 @@ def create_app(workspace_root: str) -> FastAPI:
 
     @app.exception_handler(WorkspaceError)
     async def _workspace_error(_: Request, exc: WorkspaceError) -> JSONResponse:
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={"error": exc.code, "detail": str(exc)},
-        )
+        body = {"error": exc.code, "detail": str(exc)}
+        # Merge-conflict and expiry responses carry the draft's current
+        # revision so a client can retry or re-read without a second call.
+        body.update(exc.extra)
+        return JSONResponse(status_code=exc.status_code, content=body)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -139,6 +157,35 @@ def create_app(workspace_root: str) -> FastAPI:
     @app.post("/api/restore-points/{point_id}/restore")
     async def restore_restore_point(point_id: str, body: RestoreBody) -> dict[str, Any]:
         return store.restore_restore_point(point_id, body.target, body.request_id)
+
+    # ---------------------------------------------------------- shared drafts
+    #
+    # A draft is a server-side text working copy of one committed file
+    # version. Ordinary content/tree endpoints never observe it; only
+    # publish turns it into a normal version. All state is in meta.db, so any
+    # worker (and any restart) serves the same draft.
+    @app.post("/api/drafts")
+    async def open_draft(body: PathBody) -> dict[str, Any]:
+        return store.drafts.open_draft(body.path)
+
+    @app.get("/api/drafts/{draft_id}")
+    async def read_draft(draft_id: str,
+                         revision: int | None = None) -> dict[str, Any]:
+        return store.drafts.read_draft(draft_id, revision)
+
+    @app.put("/api/drafts/{draft_id}/edits")
+    async def edit_draft(draft_id: str, body: EditBody) -> dict[str, Any]:
+        return store.drafts.apply_edit(draft_id, body.model_dump())
+
+    @app.post("/api/drafts/{draft_id}/publish")
+    async def publish_draft(draft_id: str,
+                            body: PublishBody) -> dict[str, Any]:
+        return store.drafts.publish_draft(draft_id, body.model_dump())
+
+    @app.post("/api/drafts/{draft_id}/discard")
+    async def discard_draft(draft_id: str,
+                            body: DiscardBody) -> dict[str, Any]:
+        return store.drafts.discard_draft(draft_id, body.model_dump())
 
     # ------------------------------------------------------------- handles
     @app.post("/api/open")

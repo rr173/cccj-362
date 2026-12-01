@@ -29,6 +29,7 @@ from contextlib import contextmanager
 from typing import Iterator
 
 from .errors import ChecksumMismatch, Conflict, InvalidPath, InvalidRequest, NotFound
+from .drafts import DraftService
 from .paths import MAX_NAME_LEN
 from .paths import split as split_path
 from .sync import DEFAULT_HISTORY_WINDOW, SyncService
@@ -75,6 +76,10 @@ class Store:
         except ValueError:
             history_window = DEFAULT_HISTORY_WINDOW
         self.sync = SyncService(self, history_window)
+        # Shared drafts: a server-side text working copy of one file version.
+        # Limits are stored per draft at open time, so every worker reads a
+        # draft under the limits it was created with.
+        self.drafts = DraftService.from_env(self)
         self._init_schema()
         self.startup_recover()
 
@@ -433,6 +438,8 @@ class Store:
             # Synchronisation journal + snapshot tables (same database, same
             # cross-process transactions as the tree itself).
             self.sync.init_schema(c)
+            # Shared draft text/revision/receipt tables.
+            self.drafts.init_schema(c)
 
     # ------------------------------------------------------------- blob paths
     def _blob_relpath(self, blob_id: int) -> str:
@@ -483,6 +490,9 @@ class Store:
             #     rows no point can reach, orphaned content files and stale
             #     staging directories from a crash.
             self._recover_restore_points()
+            # 1d. Drafts: reclaim revision history that fell outside each
+            #     draft's base-revision window (and text of closed drafts).
+            self.drafts.sweep_on_startup()
             # 2. Stale unfinished uploads. The tmp directory is shared by all
             #    live worker processes, so we must NOT unlink everything: a
             #    younger file may be an upload in flight in another process.
@@ -975,25 +985,12 @@ class Store:
             return {"handle": handle_id, **self._stat_obj(obj)}
 
     # ------------------------------------------------------------- writes
-    def publish_version(
-        self,
-        *,
-        obj_id: int,
-        expected_version: int,
-        tmp_abs: str,
-        size: int,
-        sha256: str,
-    ) -> int:
-        """Publish an upload as a new object version after validating it.
+    def _validate_upload(self, tmp_abs: str, size: int, sha256: str) -> None:
+        """Check the spooled bytes against the declared length/SHA-256.
 
-        Length and SHA-256 are verified against the real spooled file before
-        any metadata changes, so a failed checksum never alters the current
-        version. The blob is then renamed into place *inside* the version
-        transaction, so the version row and its file become visible together.
-        On rollback the renamed blob is unlinked again; on crash startup
-        recovery treats it as an orphan.
+        Runs outside any transaction; a mismatch deletes the temp file and
+        leaves no metadata change behind.
         """
-        # ---- content validation (outside the transaction, read-only) ----
         try:
             actual_size = os.path.getsize(tmp_abs)
         except FileNotFoundError:
@@ -1015,53 +1012,93 @@ class Store:
             raise ChecksumMismatch(
                 f"sha256 mismatch: got {actual_sha}, declared {sha256}")
 
+    def _publish_version_in_tx(
+        self,
+        c: sqlite3.Connection,
+        *,
+        obj_id: int,
+        expected_version: int,
+        tmp_abs: str,
+        size: int,
+        sha256: str,
+    ) -> dict:
+        """Create a new version row + blob inside the caller's transaction.
+
+        Returns ``{"version": int, "gc": [rowids], "blob_abs": str}``. ``gc``
+        lists version rowids whose blob files may be unlinked after commit
+        (they belong to superseded versions of this object).
+        """
+        obj = c.execute("SELECT * FROM objects WHERE id=?", (obj_id,)).fetchone()
+        if obj is None:
+            raise NotFound("file object no longer exists")
+        if obj["type"] != FILE:
+            raise Conflict("object is not a file", code="not_file")
+        cur = c.execute(
+            "SELECT MAX(version) AS v FROM object_versions WHERE object_id=?",
+            (obj_id,),
+        ).fetchone()["v"]
+        if cur != expected_version:
+            raise Conflict(
+                f"version conflict: expected {expected_version}, current {cur}",
+                code="version_conflict",
+            )
+        new_version = cur + 1
+        # The journal is recorded per surviving alias at commit time
+        # (see _begin), so writes via a hard link or an open handle reach
+        # every in-scope name without scanning the workspace.
+        self._tls.pending_publish = {
+            "obj_id": obj_id, "kind": "publish",
+            "version": new_version, "size": size, "sha256": sha256,
+        }
+        ver_id = c.execute(
+            "INSERT INTO object_versions (object_id, version, blob_path, size, sha256, created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (obj_id, new_version, "", size, sha256, _now()),
+        ).lastrowid
+        rel = self._blob_relpath(ver_id)
+        dest = self.blob_abspath(rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        renamed = False
+        try:
+            os.rename(tmp_abs, dest)
+            renamed = True
+            self._fsync_dir(os.path.dirname(dest))
+            c.execute(
+                "UPDATE object_versions SET blob_path=? WHERE id=?",
+                (rel, ver_id))
+            old_gc = self._gc_old_versions()
+        except BaseException:
+            if renamed:
+                try:
+                    os.unlink(dest)
+                except FileNotFoundError:
+                    pass
+            raise
+        return new_version, old_gc
+
+    def publish_version(
+        self,
+        *,
+        obj_id: int,
+        expected_version: int,
+        tmp_abs: str,
+        size: int,
+        sha256: str,
+    ) -> int:
+        """Publish an upload as a new object version after validating it.
+
+        Length and SHA-256 are verified against the real spooled file before
+        any metadata changes, so a failed checksum never alters the current
+        version. The blob is then renamed into place *inside* the version
+        transaction, so the version row and its file become visible together.
+        On rollback the renamed blob is unlinked again; on crash startup
+        recovery treats it as an orphan.
+        """
+        self._validate_upload(tmp_abs, size, sha256)
         with self.tx() as c:
-            obj = c.execute("SELECT * FROM objects WHERE id=?", (obj_id,)).fetchone()
-            if obj is None:
-                raise NotFound("file object no longer exists")
-            if obj["type"] != FILE:
-                raise Conflict("object is not a file", code="not_file")
-            cur = c.execute(
-                "SELECT MAX(version) AS v FROM object_versions WHERE object_id=?",
-                (obj_id,),
-            ).fetchone()["v"]
-            if cur != expected_version:
-                raise Conflict(
-                    f"version conflict: expected {expected_version}, current {cur}",
-                    code="version_conflict",
-                )
-            new_version = cur + 1
-            # The journal is recorded per surviving alias at commit time
-            # (see _begin), so writes via a hard link or an open handle reach
-            # every in-scope name without scanning the workspace.
-            self._tls.pending_publish = {
-                "obj_id": obj_id, "kind": "publish",
-                "version": new_version, "size": size, "sha256": sha256,
-            }
-            ver_id = c.execute(
-                "INSERT INTO object_versions (object_id, version, blob_path, size, sha256, created_at) "
-                "VALUES (?,?,?,?,?,?)",
-                (obj_id, new_version, "", size, sha256, _now()),
-            ).lastrowid
-            rel = self._blob_relpath(ver_id)
-            dest = self.blob_abspath(rel)
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            renamed = False
-            try:
-                os.rename(tmp_abs, dest)
-                renamed = True
-                self._fsync_dir(os.path.dirname(dest))
-                c.execute(
-                    "UPDATE object_versions SET blob_path=? WHERE id=?",
-                    (rel, ver_id))
-                old_gc = self._gc_old_versions()
-            except BaseException:
-                if renamed:
-                    try:
-                        os.unlink(dest)
-                    except FileNotFoundError:
-                        pass
-                raise
+            new_version, old_gc = self._publish_version_in_tx(
+                c, obj_id=obj_id, expected_version=expected_version,
+                tmp_abs=tmp_abs, size=size, sha256=sha256)
         # Old versions are only removed after the new version is durably
         # committed; readers still mid-download hold pins on the old row.
         self._remove_blob_files(old_gc)
